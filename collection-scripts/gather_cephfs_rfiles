@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+#
+# Collect ceph.dir.rfiles xattr on CephFS CSI globalmount roots (ODFRFE-218).
+#
+# Why this exists:
+#   CephFS recursive file-count from directory xattrs is a cheap signal for
+#   MDS load / sprawl investigations. ODF must-gather does not currently sample
+#   ceph.dir.rfiles on CSI mounts. One getfattr per mount (no tree walk).
+#
+# Provenance: ported from pg-must-gather gather_pg_cephfs_rfiles (Phased Gates).
+#
+
+BASE_COLLECTION_PATH=${BASE_COLLECTION_PATH:-"$(pwd)"}
+GETFATTR_TIMEOUT=10
+
+namespaces=$(oc get deploy --all-namespaces -o go-template \
+	--template='{{range .items}}{{if .metadata.labels}}{{printf "%s %v" .metadata.namespace (index .metadata.labels "olm.owner")}} {{printf "\n"}}{{end}}{{end}}' \
+	| grep -E 'ocs-operator|ocs-client-operator|odf-operator' | awk '{print $1}' | uniq)
+if [[ -z "${namespaces}" ]]; then
+	namespaces="openshift-storage"
+fi
+
+for ns in ${namespaces}; do
+	if ! oc get ns "${ns}" -o name >/dev/null 2>&1; then
+		continue
+	fi
+	dbglog "Collecting CephFS ceph.dir.rfiles for namespace ${ns}"
+	nodes=$(oc get nodes --no-headers 2>/dev/null | awk '/ Ready /{print $1}')
+	for node in ${nodes}; do
+		out_dir="${BASE_COLLECTION_PATH}/nodes/${node}"
+		mkdir -p "${out_dir}"
+		dbglog "ceph.dir.rfiles on node ${node}"
+		if ! timeout 180 oc debug "node/${node}" -- chroot /host /bin/bash -c '
+			TIMEOUT_SECS='"${GETFATTR_TIMEOUT}"'
+			if ! command -v getfattr >/dev/null 2>&1; then
+				echo "INFO: getfattr is not available on this node."
+				exit 0
+			fi
+			mount_lines=$(/usr/bin/mount 2>/dev/null | grep "openshift-storage.cephfs.csi.ceph.com" | grep "type ceph")
+			if [ -z "${mount_lines}" ]; then
+				echo "INFO: No CephFS CSI globalmount points found on this node."
+				exit 0
+			fi
+			echo "${mount_lines}" | while read -r line; do
+				mp=$(echo "${line}" | awk '"'"'{print $3}'"'"')
+				[ -z "${mp}" ] && continue
+				echo "=== ${mp} ==="
+				timeout "${TIMEOUT_SECS}s" getfattr -n ceph.dir.rfiles "${mp}" 2>&1 || echo "WARN: getfattr failed or timed out for ${mp}"
+			done
+		' >"${out_dir}/cephfs_rfiles.txt" 2>/dev/null; then
+			dbglog "WARN: Failed CephFS ceph.dir.rfiles on ${node}"
+		fi
+	done
+done
+
+dbglog "CephFS ceph.dir.rfiles collection completed"
