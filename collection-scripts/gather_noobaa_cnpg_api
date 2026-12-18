@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+#
+# Collect NooBaa CNPG (CloudNativePG) posture without the kubectl-cnpg plugin.
+#
+# Why this exists:
+#   gather_noobaa_resources relies on `cp_cnpg_cli` + `oc cnpg` / rsync into the
+#   cnpg-controller-manager image. That fails when the image lacks tar/rsync
+#   (DFBUGS-5929): must-gather then exits early or leaves empty cnpg_info/.
+#   Support and Phased Gates still need cluster/status/pod/SQL evidence.
+#
+# This collector uses only oc get/describe/exec/rsh against the CNPG CRs and
+# postgres pods — no plugin copy. Safe to run alongside gather_noobaa_resources;
+# it fills the gap when the plugin path fails.
+#
+# Provenance: ported from pg-must-gather gather_pg_noobaa_cnpg (Phased Gates).
+#
+
+BASE_COLLECTION_PATH=${BASE_COLLECTION_PATH:-"$(pwd)"}
+
+INSTALL_NAMESPACE=$(oc get csv -A 2>/dev/null | awk '/odf-operator/ {print $1; exit}')
+if [[ -z "${INSTALL_NAMESPACE}" ]]; then
+	INSTALL_NAMESPACE="openshift-storage"
+fi
+
+if ! oc get ns "${INSTALL_NAMESPACE}" -o name >/dev/null 2>&1; then
+	dbglog "INFO: namespace ${INSTALL_NAMESPACE} not found, skipping NooBaa CNPG API collection"
+	exit 0
+fi
+
+CNPG_CLUSTER="noobaa-db-pg-cluster"
+OUT="${BASE_COLLECTION_PATH}/noobaa/cnpg_info"
+mkdir -p "${OUT}"
+
+CNPG_CLUSTER_RESOURCE=$(oc api-resources --api-group=postgresql.cnpg.noobaa.io --namespaced=true -o name 2>/dev/null | grep "^clusters\." | head -1)
+if [[ -z "${CNPG_CLUSTER_RESOURCE}" ]]; then
+	dbglog "INFO: CNPG API group postgresql.cnpg.noobaa.io not available, skipping NooBaa CNPG API collection"
+	exit 0
+fi
+
+if ! oc get "${CNPG_CLUSTER_RESOURCE}" "${CNPG_CLUSTER}" -n "${INSTALL_NAMESPACE}" -o name >/dev/null 2>&1; then
+	dbglog "INFO: CNPG cluster ${CNPG_CLUSTER} not found in ${INSTALL_NAMESPACE}, skipping"
+	exit 0
+fi
+
+dbglog "Collecting NooBaa CNPG data via API/exec (plugin-free fallback for DFBUGS-5929)..."
+
+{
+	echo "odf-must-gather: CNPG collection without kubectl-cnpg (DFBUGS-5929 fallback)"
+	echo
+	echo "=== oc get ${CNPG_CLUSTER_RESOURCE} -o wide ==="
+	oc get "${CNPG_CLUSTER_RESOURCE}" -n "${INSTALL_NAMESPACE}" -o wide 2>&1
+	echo
+	echo "=== oc describe ${CNPG_CLUSTER_RESOURCE} ${CNPG_CLUSTER} ==="
+	oc describe "${CNPG_CLUSTER_RESOURCE}" "${CNPG_CLUSTER}" -n "${INSTALL_NAMESPACE}" 2>&1
+	echo
+	echo "=== cluster status (jsonpath) ==="
+	oc get "${CNPG_CLUSTER_RESOURCE}" "${CNPG_CLUSTER}" -n "${INSTALL_NAMESPACE}" -o jsonpath='{.status}' 2>&1 | jq . 2>/dev/null \
+		|| oc get "${CNPG_CLUSTER_RESOURCE}" "${CNPG_CLUSTER}" -n "${INSTALL_NAMESPACE}" -o jsonpath='{.status}' 2>&1
+	echo
+	echo "=== CNPG instance pods ==="
+	oc get pods -n "${INSTALL_NAMESPACE}" -l "postgresql.cnpg.noobaa.io/cluster=${CNPG_CLUSTER}" -o wide 2>&1
+} >"${OUT}/cnpg_cluster_status_api.txt"
+
+for crd in clusters backups scheduledbackups poolers publications subscriptions; do
+	if oc api-resources --api-group=postgresql.cnpg.noobaa.io --namespaced=true -o name 2>/dev/null | grep -q "^${crd}\.postgresql\.cnpg\.noobaa\.io$"; then
+		dbglog "collecting CNPG ${crd}"
+		oc get "${crd}.postgresql.cnpg.noobaa.io" -n "${INSTALL_NAMESPACE}" -o yaml \
+			>"${OUT}/${crd}.yaml" 2>/dev/null || true
+	fi
+done
+
+mapfile -t CNPG_PODS < <(oc get pods -n "${INSTALL_NAMESPACE}" -l "postgresql.cnpg.noobaa.io/cluster=${CNPG_CLUSTER}" \
+	-o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
+if [[ ${#CNPG_PODS[@]} -eq 0 ]]; then
+	mapfile -t CNPG_PODS < <(oc get pods -n "${INSTALL_NAMESPACE}" \
+		-o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+		| grep -E '^noobaa-db-pg-cluster-' | sort -u)
+fi
+
+pg_stat_statement_query="SELECT
+ substring(query, 1, 100) AS short_query,
+ round(total_exec_time::numeric, 2) AS total_exec_time,
+ calls,
+ round(mean_exec_time::numeric, 2) AS mean,
+ round((100 * total_exec_time / sum(total_exec_time::numeric) OVER ())::numeric, 2) AS percentage_cpu
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;"
+
+for pod in "${CNPG_PODS[@]}"; do
+	[[ -z "${pod}" ]] && continue
+	dbglog "CNPG postgres pod ${pod}"
+	oc get pod -n "${INSTALL_NAMESPACE}" "${pod}" -o yaml >"${OUT}/pod_${pod}.yaml" 2>/dev/null || true
+	if ! timeout 30 oc exec -n "${INSTALL_NAMESPACE}" "${pod}" -c postgres -- true >/dev/null 2>&1; then
+		dbglog "WARN: pod ${pod} not ready for exec, skipping SQL samples"
+		continue
+	fi
+	timeout 60 oc exec -n "${INSTALL_NAMESPACE}" "${pod}" -c postgres -- \
+		psql -d nbcore -c '\pset pager off' -c "${pg_stat_statement_query}" \
+		>"${OUT}/pg_stat_statements-${pod}.txt" 2>/dev/null \
+		|| timeout 60 oc rsh --namespace "${INSTALL_NAMESPACE}" "${pod}" \
+			psql -d nbcore -c '\pset pager off' -c "${pg_stat_statement_query}" \
+			>"${OUT}/pg_stat_statements-${pod}.txt" 2>/dev/null || true
+done
+
+if oc get svc -n "${INSTALL_NAMESPACE}" noobaa-db-pg-cluster-rw -o name >/dev/null 2>&1; then
+	timeout 60 oc rsh --namespace "${INSTALL_NAMESPACE}" svc/noobaa-db-pg-cluster-rw \
+		psql -d nbcore -c '\pset pager off' -c '\list+' -c '\dt+' \
+		>"${OUT}/db_list_via_cluster_rw.txt" 2>/dev/null || true
+fi
+
+date -u +"%Y-%m-%dT%H:%M:%SZ" >"${OUT}/cnpg_api_timestamp"
+dbglog "NooBaa CNPG API collection completed"
