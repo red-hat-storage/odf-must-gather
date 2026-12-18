@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+#
+# Dynamic CephFS MDS "ceph tell" collection for every CephFilesystem / rank / daemon.
+#
+# Why this exists:
+#   gather_ceph_resources hardcodes:
+#     ceph tell mds.ocs-storagecluster-cephfilesystem:0 …
+#   That misses additional filesystems, non-zero ranks, standby-replay, and
+#   floating standbys. Support bugs DFBUGS-5605 / DFBUGS-10651 require dumps
+#   across all MDS daemons (session/client/damage/ops + perf dump).
+#
+# This collector discovers CephFilesystem CRs and MDS names via `ceph fs status`
+# / `ceph fs dump` JSON and runs the tell suite against each target.
+#
+# Provenance: ported from pg-must-gather gather_pg_ceph_mds (Phased Gates).
+#
+
+BASE_COLLECTION_PATH=${BASE_COLLECTION_PATH:-"$(pwd)"}
+
+CEPH_NS=$(oc get csv -A 2>/dev/null | awk '/odf-operator|ocs-operator/ {print $1; exit}')
+if [[ -z "${CEPH_NS}" ]]; then
+	CEPH_NS="openshift-storage"
+fi
+
+OUTPUT_DIR="${BASE_COLLECTION_PATH}/ceph/must_gather_commands"
+OUTPUT_JSON_DIR="${BASE_COLLECTION_PATH}/ceph/must_gather_commands_json_output"
+ERR_DIR="${BASE_COLLECTION_PATH}/ceph/logs"
+
+MDS_SUBCMDS=(
+	dump_ops_in_flight
+	dump_blocked_ops
+	dump_historic_ops
+	"session ls"
+	"client ls"
+	"damage ls"
+)
+
+if ! oc get ns "${CEPH_NS}" -o name >/dev/null 2>&1; then
+	dbglog "INFO: ${CEPH_NS} not found, skipping dynamic MDS tell collection"
+	exit 0
+fi
+
+mapfile -t FILESYSTEMS < <(oc get cephfilesystems.ceph.rook.io -n "${CEPH_NS}" \
+	-o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
+if [[ ${#FILESYSTEMS[@]} -eq 0 ]]; then
+	dbglog "INFO: no CephFilesystem resources in ${CEPH_NS}, skipping dynamic MDS tell"
+	exit 0
+fi
+
+helper=""
+if [[ -n "${HOSTNAME:-}" ]] && oc get pod -n "${CEPH_NS}" "${HOSTNAME}-helper" -o name >/dev/null 2>&1; then
+	helper="${HOSTNAME}-helper"
+else
+	helper=$(oc get pod -n "${CEPH_NS}" -l app=rook-ceph-tools \
+		-o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | head -n 1)
+fi
+
+if [[ -z "${helper}" ]]; then
+	dbglog "INFO: no helper/tools pod in ${CEPH_NS}, skipping dynamic MDS tell"
+	exit 0
+fi
+
+mkdir -p "${OUTPUT_DIR}" "${OUTPUT_JSON_DIR}" "${ERR_DIR}"
+dbglog "Dynamic MDS tell via helper pod ${helper}"
+
+_ceph_exec() {
+	local cmd="$1"
+	timeout 120 oc -n "${CEPH_NS}" exec "${helper}" -- bash -c "${cmd} --connect-timeout=15" 2>&1
+}
+
+_fs_status_json() {
+	local fs="$1"
+	timeout 60 oc -n "${CEPH_NS}" exec "${helper}" -- bash -c \
+		"ceph fs status ${fs} --format=json --connect-timeout=15 2>/dev/null" 2>/dev/null
+}
+
+_fs_dump_json() {
+	timeout 60 oc -n "${CEPH_NS}" exec "${helper}" -- bash -c \
+		"ceph fs dump --format=json --connect-timeout=15 2>/dev/null" 2>/dev/null
+}
+
+_ranks_for_fs() {
+	local fs="$1"
+	local ranks
+	ranks=$(_fs_status_json "${fs}" \
+		| jq -r '.mdsmap[]? | select((.state // "") | test("^up:")) | .rank' 2>/dev/null | sort -nu)
+	if [[ -z "${ranks}" ]]; then
+		ranks="0"
+	fi
+	# shellcheck disable=SC2086
+	printf '%s\n' ${ranks}
+}
+
+_mds_names_from_dump() {
+	_fs_dump_json | jq -r '
+		(.filesystems[]?.mdsmap.info | .[]? | .name // empty),
+		(.standbys[]?.name // empty)
+	' 2>/dev/null
+}
+
+_run_tell() {
+	local full_cmd="$1"
+	local outfile="$2"
+	local errfile="$3"
+	dbglog "${full_cmd}"
+	{ _ceph_exec "${full_cmd}"; } >"${outfile}" 2>"${errfile}" || true
+}
+
+printf '%s\n' "${FILESYSTEMS[@]}" >"${OUTPUT_DIR}/discovered_cephfilesystems.txt"
+
+for fs in "${FILESYSTEMS[@]}"; do
+	[[ -z "${fs}" ]] && continue
+	mapfile -t RANKS < <(_ranks_for_fs "${fs}")
+	dbglog "MDS tell for filesystem ${fs}, ranks: ${RANKS[*]}"
+	for rank in "${RANKS[@]}"; do
+		[[ -z "${rank}" ]] && continue
+		for subcmd in "${MDS_SUBCMDS[@]}"; do
+			full_cmd="ceph tell mds.${fs}:${rank} ${subcmd}"
+			_run_tell "${full_cmd}" \
+				"${OUTPUT_DIR}/${full_cmd// /_}" \
+				"${ERR_DIR}/gather-${full_cmd// /_}-debug.log"
+		done
+	done
+done
+
+MDS_NAMES=()
+while IFS= read -r mds_name; do
+	[[ -n "${mds_name}" ]] && MDS_NAMES+=("${mds_name}")
+done < <(_mds_names_from_dump | sort -u)
+
+if [[ ${#MDS_NAMES[@]} -eq 0 ]]; then
+	dbglog "INFO: no MDS daemon names from fs dump; skipping perf dump"
+else
+	printf '%s\n' "${MDS_NAMES[@]}" >"${OUTPUT_DIR}/discovered_mds_names.txt"
+	dbglog "MDS perf dump for: ${MDS_NAMES[*]}"
+	for mds_name in "${MDS_NAMES[@]}"; do
+		plain_cmd="ceph tell mds.${mds_name} perf dump"
+		_run_tell "${plain_cmd}" \
+			"${OUTPUT_DIR}/${plain_cmd// /_}" \
+			"${ERR_DIR}/gather-${plain_cmd// /_}-debug.log"
+		json_outfile="${OUTPUT_JSON_DIR}/${plain_cmd// /_}_--format_json-pretty"
+		{ _ceph_exec "${plain_cmd} --format json-pretty"; } \
+			>"${json_outfile}" 2>"${ERR_DIR}/gather-${plain_cmd// /_}-json-debug.log" || true
+	done
+fi
+
+date -u +"%Y-%m-%dT%H:%M:%SZ" >"${OUTPUT_DIR}/ceph_mds_dynamic_timestamp"
+dbglog "Dynamic MDS tell collection completed"
