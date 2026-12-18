@@ -163,6 +163,8 @@ if [ "$odf" == true ]; then
     pids+=($!)
     gather_ceph_logs &
     pids+=($!)
+    gather_ceph_mon_keyrings &
+    pids+=($!)
     gather_namespaced_resources &
     pids+=($!)
     gather_clusterscoped_resources &
@@ -196,6 +198,8 @@ fi
 if [ "$cephlogs" == true ] && [ "$odf" == false ]; then
     echo "Collect ceph daemon logs..."
     gather_ceph_logs ${BASE_COLLECTION_PATH} &
+    pids+=($!)
+    gather_ceph_mon_keyrings &
     pids+=($!)
 fi
 
