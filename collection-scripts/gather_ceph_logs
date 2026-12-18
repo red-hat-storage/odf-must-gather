@@ -56,8 +56,12 @@ for ns in $namespaces; do
             cd var/log
             journalctl --since "${JCTL_FILTER_ARGS}" | gzip > journal_"${node}".gz
             journalctl --since "${JCTL_FILTER_ARGS}" -k -o short-iso-precise --utc --no-hostname | gzip > kernel_"${node}".gz
-            mkdir -p /var/tmp/ceph_kernel_debug_"${node}"
-            cp -r /sys/kernel/debug/ceph /var/tmp/ceph_kernel_debug_"${node}"/ceph
+            mkdir -p /var/tmp/ceph_kernel_debug_"${node}"/ceph
+            if [ -d /sys/kernel/debug/ceph ]; then
+                cp -a /sys/kernel/debug/ceph/. /var/tmp/ceph_kernel_debug_"${node}"/ceph/ || true
+            else
+                echo "WARN: /sys/kernel/debug/ceph not mounted or unavailable on ${node}" > /var/tmp/ceph_kernel_debug_"${node}"/ceph/MISSING.txt
+            fi
             exit
 CMDS
     done
