@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+#
+# Collect SHA-256 fingerprints of Ceph mon auth material (never raw keys).
+#
+# Why this exists:
+#   Comparing mon keyring identity across pods helps diagnose auth skew without
+#   shipping secrets. Raw keys must never leave the cluster; only validated
+#   CephX keys are hashed in-pod and the digest is archived.
+#
+# Provenance: ported from pg-must-gather gather_pg_ceph_mon_keyrings (Phased Gates).
+#
+
+BASE_COLLECTION_PATH=${BASE_COLLECTION_PATH:-"$(pwd)"}
+set +x
+
+set -o pipefail
+ns=$(oc get csv -A 2>/dev/null | awk '/odf-operator|ocs-operator/ {print $1; exit}')
+if [[ -z "${ns}" ]]; then
+	ns="openshift-storage"
+fi
+out="${BASE_COLLECTION_PATH}/ceph/must_gather_commands_json_output"
+if ! pods=$(oc -n "$ns" get pods -l app=rook-ceph-mon -o json |
+	jq -er '[.items[] | [.metadata.name, (.metadata.labels.ceph_daemon_id // .metadata.labels.mon // "-"), .status.phase] | @tsv] | sort | join("\n")'); then
+	echo "ERROR: cannot discover Ceph monitor pods in $ns"
+	exit 0
+fi
+[[ -n "$pods" ]] || exit 0
+
+# Send code, never a key, as an exec argument. Validate exactly one CephX
+# key (12-byte header plus 16 or 32 bytes) before hashing without a newline.
+remote=$(cat <<'REMOTE'
+set -o pipefail
+key=$(
+	if [[ $1 == auth ]]; then
+		ceph auth get-key mon. --connect-timeout=15
+	else
+		awk '
+			/^[[:space:]]*\[/ { mon = ($0 ~ /^[[:space:]]*\[mon\.\][[:space:]]*$/) }
+			mon && /^[[:space:]]*key[[:space:]]*=/ {
+				sub(/^[^=]*=[[:space:]]*/, "")
+				sub(/[[:space:]]+$/, "")
+				print
+			}
+		' "/var/lib/ceph/mon/ceph-$2/keyring"
+	fi | awk '
+		NR == 1 && /^[A-Za-z0-9+\/]+=+$/ { key = $0 }
+		END { if (NR != 1 || !key) exit 1; printf "%s", key }
+') || exit 1
+printf %s "$key" | base64 -d | od -An -v -tu1 | awk '
+	{ for (i = 1; i <= NF; i++) byte[++n] = $i }
+	END {
+		if (byte[2] != 0 || byte[12] != 0 || n != 12 + byte[11]) exit 1
+		if (!((byte[1] == 1 && n == 28) || (byte[1] == 2 && n == 44))) exit 1
+	}
+' || exit 1
+printf %s "$key" | sha256sum
+REMOTE
+)
+
+digest() {
+	local result
+	result=$(timeout 30 oc -n "$ns" exec "$@") || return 1
+	[[ $result =~ ^([0-9a-f]{64})[[:space:]]+-$ ]] || return 1
+	printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# Prefer the gather helper, then try running toolboxes if necessary.
+auth=""
+helper=""
+if [[ -n ${HOSTNAME:-} ]] && oc get pod -n "$ns" "$HOSTNAME-helper" -o name >/dev/null 2>&1; then
+	helper="$HOSTNAME-helper"
+	auth=$(digest "$helper" -- bash -c "$remote" pg auth)
+fi
+if [[ -z "$auth" ]]; then
+	while read -r helper; do
+		[[ -n "$helper" ]] || continue
+		auth=$(digest "$helper" -- bash -c "$remote" pg auth) && break
+	done < <(oc -n "$ns" get pods -l app=rook-ceph-tools -o json |
+		jq -r '.items[] | select(.status.phase == "Running") | .metadata.name')
+fi
+
+rows='[]'
+while IFS=$'\t' read -r pod id phase; do
+	value=""
+	if [[ $phase == Running && $id =~ ^[a-z]+$ ]]; then
+		value=$(digest "$pod" -c mon -- bash -c "$remote" pg mon "$id")
+	fi
+	rows=$(jq -c --arg pod "$pod" --arg id "$id" --arg phase "$phase" --arg sha256 "$value" \
+		'. + [{$pod, $id, $phase, sha256: (if $sha256 == "" then null else $sha256 end)}]' \
+		<<<"$rows") || exit 1
+done <<<"$pods"
+
+mkdir -p "$out" || exit 1
+jq -n --arg namespace "$ns" --arg helper "$helper" --arg sha256 "$auth" --argjson monitors "$rows" \
+	'{$namespace, auth: (if $sha256 == "" then null else {pod: $helper, $sha256} end), $monitors}' \
+	>"$out/ceph_mon_keyrings.json"
+
+dbglog "Ceph mon keyring fingerprints written to $out/ceph_mon_keyrings.json"
