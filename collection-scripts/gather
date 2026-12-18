@@ -185,6 +185,8 @@ if [ "$noobaa" == true ]; then
     echo "Collect noobaa logs..."
     gather_noobaa_resources ${BASE_COLLECTION_PATH} &
     pids+=($!)
+    gather_noobaa_cnpg_api &
+    pids+=($!)
 fi
 
 if [ "$ceph" == true ] && [ "$odf" == false ]; then

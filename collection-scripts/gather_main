@@ -27,6 +27,9 @@ procids+=($!)
 gather_cnsa &
 procids+=($!)
 
+gather_noobaa_cnpg_api &
+procids+=($!)
+
 # Check if procid array has any values, if so, wait for them to finish
 if [ ${#procids[@]} -ne 0 ]; then
     echo "Waiting on collection scripts to finish."
