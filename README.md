@@ -22,6 +22,10 @@ List of arguments that can be passed to the odf-must-gather are:
 -ns, --namespaced         Collect namespaced resources
 -cs, --clusterscoped      Collect clusterscoped resources
 -m,  --minimal            Collect storagecluster, cephcluster CRDs and operator CSVs
+-e,  --exclude            Collect everything from FULL collection mode except the given
+                          comma-separated component(s). Valid components: namespaced,
+                          clusterscoped, noobaa, ceph, ceph-logs, dr, provider, cnsa.
+                          Cannot be combined with the other flags above.
 -h,  --help               Print this help message
 ```
 
@@ -33,6 +37,9 @@ listed above to achieve that. If no arg is supplied the script
 will run in FULL collection mode and will gather all the resources
 from your cluster. This might take longer on some environments.
 
+Alternatively, use -e/--exclude to run FULL collection mode while
+skipping one or more specific components.
+
 Note: Provide each arg separately and do not chain them like:
 ```
 $ oc adm must-gather --image=<odf-must-gather-image> -- /usr/bin/gather  -dpnc          # Wrong
@@ -41,6 +48,7 @@ $ oc adm must-gather --image=<odf-must-gather-image> -- /usr/bin/gather -d -p -n
 Examples:
 ```
 $ oc adm must-gather --image=<odf-must-gather-image> -- /usr/bin/gather -d -n --ceph    # Collect DR, noobaa and ceph logs only.
+$ oc adm must-gather --image=<odf-must-gather-image> -- /usr/bin/gather --exclude dr,noobaa  # Collect everything except DR and noobaa.
 $ oc adm must-gather --image=<odf-must-gather-image> -- /usr/bin/gather -h              # Print help
 ```
 

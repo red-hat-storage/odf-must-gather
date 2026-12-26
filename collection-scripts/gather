@@ -14,6 +14,10 @@ default=true
 minimal=false
 cnsa=false
 
+# Components that can be passed to -e/--exclude
+VALID_EXCLUDE_COMPONENTS=(namespaced clusterscoped noobaa ceph ceph-logs dr provider cnsa)
+exclude_components=()
+
 # Store PIDs of all the subprocesses
 pids=()
 
@@ -69,6 +73,20 @@ while [[ $# -gt 0 ]]; do
         default=false
         shift
         ;;
+    -e | --exclude)
+        if [[ -z "${2:-}" || "${2}" == -* ]]; then
+            echo "Error: $1 requires a value. See help, $0 -h." >&2
+            exit 1
+        fi
+        IFS=',' read -ra _excl_parts <<<"$2"
+        exclude_components+=("${_excl_parts[@]}")
+        shift 2
+        ;;
+    --exclude=*)
+        IFS=',' read -ra _excl_parts <<<"${1#*=}"
+        exclude_components+=("${_excl_parts[@]}")
+        shift
+        ;;
     -h | --help)
         help=true
         default=false
@@ -107,6 +125,11 @@ Options:
   -cs, --clusterscoped      Collect clusterscoped resources
   -cn, --cnsa               Collect must-gather for CNSA
   -m,  --minimal            Collect storagecluster, cephcluster CRDs and operator CSVs
+  -e,  --exclude            Collect everything from FULL collection mode except the
+                            given comma-separated component(s). Valid components:
+                            namespaced, clusterscoped, noobaa, ceph, ceph-logs, dr,
+                            provider, cnsa. Cannot be combined with the other flags
+                            above.
   -h,  --help               Print this help message
 
 Description:
@@ -116,12 +139,16 @@ Description:
   will run in FULL collection mode and will gather all the resources
   from your cluster. This might take longer on some environments.
 
+  Alternatively, use -e/--exclude to run FULL collection mode while
+  skipping one or more specific components.
+
 Note: Provide each arg separately and do not chain them like:
   $ oc adm must-gather --image=<odf-must-gather-image> -- $0  -dpnc          # Wrong
   $ oc adm must-gather --image=<odf-must-gather-image> -- $0  -d -p -n -c    # Correct
 
 Examples:
   $ oc adm must-gather --image=<odf-must-gather-image> -- $0 -d -n --ceph    # Collect DR, noobaa and ceph logs only.
+  $ oc adm must-gather --image=<odf-must-gather-image> -- $0 --exclude dr,noobaa  # Collect everything except DR and noobaa.
   $ oc adm must-gather --image=<odf-must-gather-image> -- $0 -h              # Print help
 EOF
 }
@@ -129,6 +156,34 @@ EOF
 # If help is requested, we print it out and do nothing else (exit 0)
 if [ "$help" = true ]; then
     display_help && exit 0
+fi
+
+if [ ${#exclude_components[@]} -gt 0 ]; then
+    # --exclude augments the default FULL collection, so it cannot be
+    # combined with the flags that already select a modular subset.
+    if [ "$odf" = true ] || [ "$dr" = true ] || [ "$pc" = true ] || [ "$noobaa" = true ] ||
+        [ "$ceph" = true ] || [ "$cephlogs" = true ] || [ "$namespaced" = true ] ||
+        [ "$clusterscoped" = true ] || [ "$cnsa" = true ] || [ "$minimal" = true ]; then
+        echo "Error: -e/--exclude cannot be combined with other collection mode flags. See help, $0 -h." >&2
+        exit 1
+    fi
+
+    for component in "${exclude_components[@]}"; do
+        valid=false
+        for valid_component in "${VALID_EXCLUDE_COMPONENTS[@]}"; do
+            if [ "$component" == "$valid_component" ]; then
+                valid=true
+                break
+            fi
+        done
+        if [ "$valid" == false ]; then
+            echo "Error: Unknown component '${component}' passed to --exclude." >&2
+            echo "Valid components: ${VALID_EXCLUDE_COMPONENTS[*]}" >&2
+            exit 1
+        fi
+    done
+
+    export MG_EXCLUDE_COMPONENTS="${exclude_components[*]}"
 fi
 
 export BASE_COLLECTION_PATH="must-gather"
@@ -146,6 +201,10 @@ export_pod_image_details
 
 if [ -n "${LOG_FILTER_ARGS:-}" ]; then
     dbglog "Logs will be filtered using: ${LOG_FILTER_ARGS}"
+fi
+
+if [ -n "${MG_EXCLUDE_COMPONENTS:-}" ]; then
+    dbglog "Excluding components from collection: ${MG_EXCLUDE_COMPONENTS}"
 fi
 
 # Call pre-install.sh, see commit msg

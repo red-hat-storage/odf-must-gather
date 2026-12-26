@@ -126,6 +126,14 @@ function cp_noobaa_cli() {
   fi
 }
 
+# is_excluded checks whether the given component name is present
+# in the space-separated MG_EXCLUDE_COMPONENTS list (set by gather
+# when --exclude is used)
+is_excluded() {
+    local component="$1"
+    [[ " ${MG_EXCLUDE_COMPONENTS:-} " == *" ${component} "* ]]
+}
+
 # cp_cnpg_cli copies the cnpg CLI from cnpg operator pod
 # it requires the install namespace of odf-operator to work
 function cp_cnpg_cli() {
@@ -154,3 +162,4 @@ export -f parse_since_time
 export -f export_pod_image_details
 export -f cp_noobaa_cli
 export -f cp_cnpg_cli
+export -f is_excluded
