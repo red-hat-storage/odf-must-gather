@@ -2,30 +2,37 @@
 
 procids=()
 
+# run_component launches a gather function unless its component
+# name is present in MG_EXCLUDE_COMPONENTS (set by gather --exclude)
+run_component() {
+    local name="$1"
+    shift
+
+    if is_excluded "${name}"; then
+        echo "Skipping ${name} collection (excluded)..."
+        return
+    fi
+
+    "$@" &
+    procids+=($!)
+}
+
 # Call other gather scripts in parallel
-gather_namespaced_resources &
-procids+=($!)
+run_component namespaced gather_namespaced_resources
 
-gather_clusterscoped_resources &
-procids+=($!)
+run_component clusterscoped gather_clusterscoped_resources
 
-gather_noobaa_resources &
-procids+=($!)
+run_component noobaa gather_noobaa_resources
 
-gather_ceph_logs &
-procids+=($!)
+run_component ceph-logs gather_ceph_logs
 
-gather_ceph_pod_logs &
-procids+=($!)
+run_component ceph gather_ceph_pod_logs
 
-gather_dr_resources &
-procids+=($!)
+run_component dr gather_dr_resources
 
-gather_odf_client &
-procids+=($!)
+run_component provider gather_odf_client
 
-gather_cnsa &
-procids+=($!)
+run_component cnsa gather_cnsa
 
 # Check if procid array has any values, if so, wait for them to finish
 if [ ${#procids[@]} -ne 0 ]; then
